@@ -1,0 +1,12 @@
+models:
+  - name: daily_average
+    config:
+      meta:
+        owner: "Data Team"
+      tags: ["weather_prod"]
+
+    columns:
+      - name: city
+      - name: date
+      - name: avg_temperature
+      - name: avg_wind_speed

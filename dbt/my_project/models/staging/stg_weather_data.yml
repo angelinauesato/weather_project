@@ -1,0 +1,15 @@
+models:
+  - name: stg_weather_data
+    config:
+      meta:
+        owner: "Data Team"
+      tags: ["stg"]
+
+    columns:
+      - name: id
+      - name: city
+      - name: temperature
+      - name: weather_descriptions
+      - name: wind_speed
+      - name: time as weather_time_local
+      - name: inserted_at_local

@@ -1,0 +1,26 @@
+my_project:
+  outputs:
+    dev:
+      dbname: db
+      host: postgres
+      pass: qwerty
+      port: 5432
+      schema: dev
+      threads: 4
+      type: postgres
+      user: db_user
+      sslmode: disable
+  target: dev
+
+my_lightdash_project: # This must match the 'profile' name in dbt_project.yml
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: postgres        # This is the service name from your docker-compose.yml
+      user: db_user
+      password: qwerty
+      port: 5432
+      dbname: db
+      schema: dev     # The schema where dbt will build your models
+      threads: 4

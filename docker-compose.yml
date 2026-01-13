@@ -1,0 +1,215 @@
+version: '3.8'
+
+x-airflow-common:
+  &airflow-common
+  build: .
+  # image: apache/airflow:2.8.1-python3.11
+  environment:
+    &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    DBT_PROFILES_DIR: /opt/airflow/dbt/my_project
+    _PIP_ADDITIONAL_REQUIREMENTS: 'dbt-core dbt-postgres'
+    _AIRFLOW_OS_DEPENDENCIES: "git"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./api-requests:/opt/airflow/api-requests
+    - ./dbt:/opt/airflow/dbt
+    - /var/run/docker.sock:/var/run/docker.sock
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-db-volume:/var/lib/postgresql/data
+      # Mount the certificates into the container
+      - ./postgres-ssl/server.crt:/var/lib/postgresql/server.crt:ro
+      - ./postgres-ssl/server.key:/var/lib/postgresql/server.key:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+    ports:
+      - "5432:5432"
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        if [ ! -f /opt/airflow/.initialized ]; then
+          airflow db migrate
+          airflow users create \
+            --username airflow \
+            --firstname Admin \
+            --lastname User \
+            --role Admin \
+            --email admin@example.com \
+            --password airflow
+          touch /opt/airflow/.initialized
+        fi
+        echo "Initialization complete"
+    environment:
+      <<: *airflow-common-env
+    user: "${AIRFLOW_UID:-50000}:0"
+
+  lightdash:
+    image: lightdash/lightdash:latest
+    platform: linux/amd64
+    ports:
+      - "8081:8080" # Map to 8081 to avoid conflict with Airflow (8080)
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      - LIGHTDASH_SECRET=super_secret_random_string_here
+      - NODE_ENV=production
+      # Database connection (Using your existing postgres service)
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGUSER=airflow
+      - PGPASSWORD=airflow
+      - PGDATABASE=lightdash_db
+      - PGSSLMODE=disable
+      - NODE_TLS_REJECT_UNAUTHORIZED=0
+      - LIGHTDASH_INSTALLATION_TYPE=docker_standalone
+      - GROUPS_ENABLED=false
+      # This forces Lightdash to use the database/local memory for result sets
+      - LIGHTDASH_QUERY_RESULTS_TTL_MS=0
+      # S3 / MinIO Config (The Pagination Fix)
+      - S3_ENDPOINT=http://minio:9000
+      - S3_BUCKET=lightdash-results
+      - S3_REGION=us-east-1
+      - S3_ACCESS_KEY=minioadmin
+      - S3_SECRET_KEY=minioadmin
+      - S3_FORCE_PATH_STYLE=true
+      # For Lightdash to work with your DBT project
+      - DBT_PROJECT_DIR=/usr/app/dbt
+      - DBT_PROFILES_DIR=/usr/app/dbt
+    volumes:
+      # Map your local dbt folder so Lightdash can read your models
+      - ./dbt/my_project:/usr/app/dbt
+    networks:
+      - default
+  # Helper to create the Lightdash database inside your existing Postgres
+  lightdash-db-setup:
+    image: postgres:15
+    command: >
+      bash -c "psql -h postgres -U airflow -d airflow -c 'CREATE DATABASE lightdash_db;' || true"
+    environment:
+      - PGPASSWORD=airflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - default
+
+  # Small local S3 replacement
+  minio:
+    image: minio/minio
+    ports:
+      - "9000:9000"
+      - "9001:9001" # MinIO Console
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      retries: 3
+
+  minio-setup:
+    image: minio/mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/mc alias set local http://minio:9000 minioadmin minioadmin;
+      /usr/bin/mc mb local/lightdash-results || true;
+      exit 0;
+      "
+  my-pgadmin-postgres:
+    image: dpage/pgadmin4:latest
+    container_name: my-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: angelina.uesato@gmail.com
+      PGADMIN_DEFAULT_PASSWORD: qwerty
+      # This allows pgAdmin to start without prompting for a master password
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: 'False'
+    ports:
+      - "9090:80"
+    depends_on:
+      - postgres
+    restart: always
+  ubuntu-dev:
+    image: ubuntu:22.04
+    container_name: ubuntu-dev
+    command: sleep infinity
+    volumes:
+      - .:/workspace
+    environment:
+      - DEBIAN_FRONTEND=noninteractive
+    networks:
+      - default
+volumes:
+  postgres-db-volume:
+  minio-data:
+  redis:
+    external: false

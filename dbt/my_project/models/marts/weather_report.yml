@@ -1,0 +1,13 @@
+models:
+  - name: weather_report
+    config:
+      meta:
+        owner: "Data Team"
+      tags: ["weather_prod"]
+
+    columns:
+      - name: city
+      - name: temperature
+      - name: weather_descriptions
+      - name: wind_speed
+      - name: weather_time_local
